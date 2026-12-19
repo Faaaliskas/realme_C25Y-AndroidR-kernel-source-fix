@@ -168,7 +168,11 @@ else
 KBUILD_IMAGE	:= $(boot)/Image.gz
 endif
 
-KBUILD_DTBS	:= dtbs
+# This tree does not ship every DTS/DTSI file referenced by the
+# Unisoc device tree Makefiles, so building DTBs as part of the
+# default target fails.  Keep "make dtbs" available explicitly, but
+# do not build device trees for the normal kernel image.
+KBUILD_DTBS	:=
 
 BUILD_DTC_PATH = $(subst $\",,$(CONFIG_BUILD_ARM64_DTC))
 ifneq ($(BUILD_DTC_PATH),)
