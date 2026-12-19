@@ -61,7 +61,7 @@ kernel: check-toolchain
 		PATH="$(CLANG_PREBUILT_BIN):$(GCC_PREBUILT_BIN):$$PATH" \
 			$(KERNEL_MAKE) $(DEFCONFIG)
 	PATH="$(CLANG_PREBUILT_BIN):$(GCC_PREBUILT_BIN):$$PATH" \
-		$(KERNEL_MAKE) -j$(JOBS) Image.gz
+		$(KERNEL_MAKE) -j$(JOBS) all
 
 clean: check-toolchain
 	PATH="$(CLANG_PREBUILT_BIN):$(GCC_PREBUILT_BIN):$$PATH" \
