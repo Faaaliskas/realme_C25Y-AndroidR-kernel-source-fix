@@ -2074,7 +2074,6 @@ static bool cm_manager_adjust_current(struct charger_manager *cm,
 	union power_supply_propval val;
 	struct power_supply *psy;
 	int term_volt, target_cur, i, ret = -ENODEV;
-	int configured = 0;
 
 	if (cm->charging_status != 0 &&
 	    !(cm->charging_status & (CM_CHARGE_TEMP_OVERHEAT | CM_CHARGE_TEMP_COLD)))
@@ -2134,20 +2133,10 @@ static bool cm_manager_adjust_current(struct charger_manager *cm,
 				ret);
 			continue;
 		}
-
-		configured++;
 	}
 
-	/*
-	 * A single configured charger is enough to keep charging: the slave
-	 * charger may be absent or reject the request while the main charger
-	 * works.  Treating any failure as fatal left is_normal=false forever.
-	 */
-	if (!configured) {
-		dev_err(cm->dev, "failed to configure any charger, ret = %d\n",
-			ret);
+	if (ret)
 		return false;
-	}
 
 	if (get_en_charge_state()) {
 		try_charger_enable(cm, true);
@@ -2227,9 +2216,6 @@ static int cm_manager_jeita_current_monitor(struct charger_manager *cm)
 	if (!is_ext_pwr_online(cm)) {
 		if (last_jeita_status != -1)
 			last_jeita_status = -1;
-		temp_up_trigger = 0;
-		temp_down_trigger = 0;
-		is_normal = true;
 
 		return 0;
 	}
@@ -2250,23 +2236,6 @@ static int cm_manager_jeita_current_monitor(struct charger_manager *cm)
 
 	dev_info(cm->dev, "current-last jeita status: %d-%d, current temperature: %d\n",
 		 cur_jeita_status, last_jeita_status, desc->temperature);
-
-	/*
-	 * If a previous adjustment failed (charger not ready yet or a
-	 * transient power supply error), keep retrying while the current
-	 * JEITA state is in the normal range.  Updating last_jeita_status
-	 * even on failure used to stop all retries when the temperature
-	 * stayed in the same bucket, leaving CM_CHARGE_TEMP_OVERHEAT set
-	 * and the charger disabled forever.
-	 */
-	if (!is_normal && cur_jeita_status > 0 &&
-	    cur_jeita_status < desc->jeita_tab_size) {
-		is_normal = cm_manager_adjust_current(cm, cur_jeita_status);
-		last_jeita_status = cur_jeita_status;
-		temp_up_trigger = 0;
-		temp_down_trigger = 0;
-		goto out;
-	}
 
 	/*
 	 * We should give a initial jeita status with adjusting the charging
