@@ -41,10 +41,16 @@ jobs:
         run: |
           make -f Makefile.build -j"$(nproc)"
 
+      - name: Verify Module Signature Policy
+        run: |
+          grep -q '^CONFIG_MODULE_SIG=y' out/.config
+          grep -q '^# CONFIG_MODULE_SIG_FORCE is not set' out/.config
+
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: RMX3265-kernel-r383902
+          include-hidden-files: true
           path: |
             out/arch/arm64/boot/Image.gz
             out/arch/arm64/boot/Image
