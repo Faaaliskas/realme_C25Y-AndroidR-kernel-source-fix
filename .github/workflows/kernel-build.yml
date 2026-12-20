@@ -23,18 +23,19 @@ jobs:
             libelf-dev libncurses-dev libssl-dev libyaml-dev libtinfo5 libedit2 libxml2 \
             lz4 rsync zip unzip
 
-      - name: Fetch Stock Prebuilt Toolchains
+      - name: Fetch Stock Clang 11.0.2 and GCC Toolchains
         run: |
           mkdir -p ../prebuilts-master/clang/host/linux-x86
           mkdir -p ../prebuilts/gcc/linux-x86/aarch64
-          git clone --depth=1 \
-            https://github.com/AOSP-10/prebuilts_clang_host_linux-x86_clang-r383902.git \
-            ../prebuilts-master/clang/host/linux-x86/clang-r383902
+          git clone --depth=1 -b 10.0 \
+            https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6573524.git \
+            ../prebuilts-master/clang/host/linux-x86/clang-r383902b
           git clone --depth=1 -b lineage-19.1 \
             https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
             ../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9
-          ../prebuilts-master/clang/host/linux-x86/clang-r383902/bin/clang --version
-          ../prebuilts-master/clang/host/linux-x86/clang-r383902/bin/ld.lld --version
+          ../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang --version
+          ../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang --version | grep -q 'clang version 11\.0\.2'
+          ../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/ld.lld --version
           ../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-gcc --version
 
       - name: Build RMX3265 Kernel
@@ -49,7 +50,7 @@ jobs:
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: RMX3265-kernel-r383902
+          name: RMX3265-kernel-r383902b
           include-hidden-files: true
           path: |
             out/arch/arm64/boot/Image.gz

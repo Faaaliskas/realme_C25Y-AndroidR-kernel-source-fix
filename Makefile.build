@@ -1,6 +1,6 @@
 # Standalone build wrapper for the Realme C25Y (RMX3269 / RMX3265) kernel.
 #
-# The stock kernel was built with Android Clang 11.0.2 (clang-r383902)
+# The stock kernel was built with Android Clang 11.0.2 (clang-r383902b)
 # and LLD 11.0.2, using the Android GCC 4.9 aarch64 binutils
 # (see build.config.common and build.config.aarch64).  This wrapper
 # reproduces that toolchain selection instead of using the host compiler.
@@ -8,7 +8,7 @@
 # Usage:
 #   make -f Makefile.build                      # defconfig + Image.gz
 #   make -f Makefile.build defconfig            # RMX3265_defconfig
-#   make -f Makefile.build CLANG_PREBUILT_BIN=/path/to/clang-r383902/bin \
+#   make -f Makefile.build CLANG_PREBUILT_BIN=/path/to/clang-r383902b/bin \
 #                          GCC_PREBUILT_BIN=/path/to/aarch64-linux-android-4.9/bin
 #
 # Outputs: $(OUT)/arch/arm64/boot/Image.gz, $(OUT)/vmlinux, $(OUT)/System.map
@@ -16,7 +16,7 @@
 ARCH		:= arm64
 DEFCONFIG	:= RMX3265_defconfig
 
-# Same compiler/linker as the stock Realme kernel (clang-r383902 / LLD 11.0.2).
+# Same compiler/linker as the stock Realme kernel (clang-r383902b / LLD 11.0.2).
 CC		:= clang
 LD		:= ld.lld
 CLANG_TRIPLE	:= aarch64-linux-gnu-
@@ -24,7 +24,7 @@ CROSS_COMPILE	:= aarch64-linux-androidkernel-
 
 # Same prebuilt locations as build.config.common / build.config.aarch64,
 # relative to the Android source root (the parent of the kernel tree).
-CLANG_PREBUILT_BIN ?= $(CURDIR)/../prebuilts-master/clang/host/linux-x86/clang-r383902/bin
+CLANG_PREBUILT_BIN ?= $(CURDIR)/../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin
 GCC_PREBUILT_BIN   ?= $(CURDIR)/../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin
 
 OUT		?= $(CURDIR)/out
@@ -41,7 +41,7 @@ all: kernel
 check-toolchain:
 	@test -x "$(CLANG_PREBUILT_BIN)/clang" || \
 		{ echo "clang not found in CLANG_PREBUILT_BIN=$(CLANG_PREBUILT_BIN)"; \
-		  echo "Set CLANG_PREBUILT_BIN to the clang-r383902 bin directory."; exit 1; }
+		  echo "Set CLANG_PREBUILT_BIN to the clang-r383902b bin directory."; exit 1; }
 	@test -x "$(CLANG_PREBUILT_BIN)/ld.lld" || \
 		{ echo "ld.lld not found in CLANG_PREBUILT_BIN=$(CLANG_PREBUILT_BIN)"; exit 1; }
 	@test -x "$(GCC_PREBUILT_BIN)/$(CROSS_COMPILE)elfedit" || \
