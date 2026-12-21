@@ -28,12 +28,14 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/soc/sprd/sprd_usbpinmux.h>
 #include <linux/usb.h>
 #include <linux/usb/phy.h>
 #include <linux/usb/usb_phy_generic.h>
 #include <linux/wait.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
+#include <linux/usb/sprd_usbm.h>
 #include <linux/tp_usb_notifier.h>
 
 #include "musb_core.h"
@@ -71,6 +73,7 @@ struct sprd_glue {
 	struct notifier_block		hot_plug_nb;
 	struct notifier_block		vbus_nb;
 	struct notifier_block		id_nb;
+	struct notifier_block		audio_nb;
 
 	bool		bus_active;
 	bool		vbus_active;
@@ -81,10 +84,16 @@ struct sprd_glue {
 	u32		usb_pub_slp_poll_offset;
 	u32		usb_pub_slp_poll_mask;
 	bool		suspending;
+	bool		retry_charger_detect;
 };
 
 static int boot_charging;
 static int tp_usb_flag = 0;
+#if IS_ENABLED(CONFIG_SPRD_USBM)
+static const bool is_slave = true;
+#else
+static const bool is_slave;
+#endif
 
 static void sprd_musb_enable(struct musb *musb)
 {
@@ -95,6 +104,18 @@ static void sprd_musb_enable(struct musb *musb)
 
 	/* soft connect */
 	if (glue->dr_mode == USB_DR_MODE_HOST) {
+
+		/* Musb controller process go as device default.
+		 * From asic,controller will wait 150ms and then check vbus
+		 * if vbus is powered up.
+		 * Session reg effects relay on vbus checked ok while seted.
+		 * If not sleep,it will contine cost 150ms to check vbus ok
+		 * before session take effect.Which may cause session effect
+		 * timeout and usb switch to host failed Sometimes.
+		 */
+		if (glue->retry_charger_detect)
+			mdelay(150);
+
 		devctl |= MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
 		otgextcsr = musb_readb(musb->mregs, MUSB_OTG_EXT_CSR);
@@ -154,6 +175,27 @@ static irqreturn_t sprd_musb_interrupt(int irq, void *__hci)
 		return retval;
 	}
 
+	/* In order to implement 2nd charger detection
+	 * initialize musb controller, so musb IRQ may
+	 * happen during 2nd charger detection flow.
+	 * In this case: USB handler clear IRQ & SOFT_CONN.
+	 */
+	if (glue->retry_charger_detect) {
+		spin_unlock(&glue->lock);
+		mask8 = musb_readb(musb->mregs, MUSB_POWER);
+		mask8 &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, mask8);
+		dev_err(musb->controller,
+			"interrupt status: 0x%x 0x%x - 0x%x 0x%x - 0x%x 0%x\n",
+			 musb_readb(musb->mregs, MUSB_INTRUSBE),
+			 musb_readb(musb->mregs, MUSB_INTRUSB),
+			 musb_readw(musb->mregs, MUSB_INTRTXE),
+			 musb_readw(musb->mregs, MUSB_INTRTX),
+			 musb_readw(musb->mregs, MUSB_INTRRXE),
+			 musb_readw(musb->mregs, MUSB_INTRRX));
+		return retval;
+	}
+
 	spin_lock(&musb->lock);
 	mask8 = musb_readb(musb->mregs, MUSB_INTRUSBE);
 	int_usb = musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB) & mask8;
@@ -187,7 +229,8 @@ static int sprd_musb_init(struct musb *musb)
 
 	musb->phy = glue->phy;
 	musb->xceiv = glue->xceiv;
-	sprd_musb_enable(musb);
+	if (!is_slave)
+		sprd_musb_enable(musb);
 
 	musb->isr = sprd_musb_interrupt;
 
@@ -502,6 +545,11 @@ static int musb_sprd_vbus_notifier(struct notifier_block *nb,
 	struct sprd_glue *glue = container_of(nb, struct sprd_glue, vbus_nb);
 	unsigned long flags;
 
+	if (is_slave) {
+		dev_info(glue->dev, "%s, event(%ld) ignored in slave mode\n", __func__, event);
+		return 0;
+	}
+
 	if (event) {
 		spin_lock_irqsave(&glue->lock, flags);
 		if (glue->vbus_active == 1 || glue->dr_mode == USB_DR_MODE_HOST) {
@@ -515,8 +563,8 @@ static int musb_sprd_vbus_notifier(struct notifier_block *nb,
 		if(tp_usb_flag == 0){
 			tp_usb_notifier_call_chain(1,NULL);
 			tp_usb_flag = 1;
-		}
 
+		}
 		glue->vbus_active = 1;
 		glue->wq_mode = USB_DR_MODE_PERIPHERAL;
 		queue_work(system_unbound_wq, &glue->work);
@@ -555,6 +603,11 @@ static int musb_sprd_id_notifier(struct notifier_block *nb,
 	struct sprd_glue *glue = container_of(nb, struct sprd_glue, id_nb);
 	unsigned long flags;
 
+	if (is_slave) {
+		dev_info(glue->dev, "%s, event(%ld) ignored in slave mode\n", __func__, event);
+		return 0;
+	}
+
 	if (event) {
 		spin_lock_irqsave(&glue->lock, flags);
 		if (glue->vbus_active == 1 || glue->dr_mode == USB_DR_MODE_PERIPHERAL) {
@@ -585,6 +638,48 @@ static int musb_sprd_id_notifier(struct notifier_block *nb,
 		spin_unlock_irqrestore(&glue->lock, flags);
 		dev_info(glue->dev,
 			"host disconnect detected from ID GPIO.\n");
+	}
+
+	return 0;
+}
+
+static int musb_sprd_audio_notifier(struct notifier_block *nb,
+				unsigned long event, void *data)
+
+{
+	struct sprd_glue *glue = container_of(nb, struct sprd_glue, audio_nb);
+	unsigned long flags;
+
+	dev_dbg(glue->dev, "[%s]event(%ld)\n", __func__, event);
+
+	if (event) {
+		spin_lock_irqsave(&glue->lock, flags);
+		if (glue->vbus_active == 1 || glue->dr_mode == USB_DR_MODE_PERIPHERAL) {
+			spin_unlock_irqrestore(&glue->lock, flags);
+			dev_info(glue->dev, "ignore host connection detected from audio.\n");
+			return 0;
+		}
+
+		glue->vbus_active = 1;
+		glue->wq_mode = USB_DR_MODE_HOST;
+		queue_work(system_unbound_wq, &glue->work);
+		spin_unlock_irqrestore(&glue->lock, flags);
+		dev_info(glue->dev,
+			"host connection detected from audio.\n");
+	} else {
+		spin_lock_irqsave(&glue->lock, flags);
+		if (glue->vbus_active == 0 || glue->dr_mode == USB_DR_MODE_PERIPHERAL) {
+			spin_unlock_irqrestore(&glue->lock, flags);
+			dev_info(glue->dev, "ignore host disconnect detected from audio.\n");
+			return 0;
+		}
+
+		glue->vbus_active = 0;
+		glue->wq_mode = USB_DR_MODE_HOST;
+		queue_work(system_unbound_wq, &glue->work);
+		spin_unlock_irqrestore(&glue->lock, flags);
+		dev_info(glue->dev,
+			"host disconnect detected from audio.\n");
 	}
 
 	return 0;
@@ -654,10 +749,57 @@ static int musb_sprd_suspend_child(struct device *dev, void *data)
 	return 0;
 }
 
+static enum usb_charger_type
+musb_sprd_retry_charger_detect(struct sprd_glue *glue)
+{
+	enum usb_charger_type type = UNKNOWN_TYPE;
+	struct usb_phy *usb_phy = glue->xceiv;
+	struct musb *musb = platform_get_drvdata(glue->musb);
+	unsigned long flags;
+	u8 pwr;
+
+	dev_dbg(glue->dev, "%s musb_sprd enter\n", __func__);
+	spin_lock_irqsave(&glue->lock, flags);
+	glue->retry_charger_detect = true;
+	spin_unlock_irqrestore(&glue->lock, flags);
+	if (!clk_prepare_enable(glue->clk)) {
+		usb_phy_init(glue->xceiv);
+		musb_writeb(musb->mregs, MUSB_INTRUSBE, 0);
+		musb_writeb(musb->mregs, MUSB_INTRTXE, 0);
+		musb_writeb(musb->mregs, MUSB_INTRRXE, 0);
+		pwr = musb_readb(musb->mregs, MUSB_POWER);
+		pwr |= MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, pwr);
+
+		type = usb_phy->retry_charger_detect(glue->xceiv);
+
+		pwr = musb_readb(musb->mregs, MUSB_POWER);
+		pwr &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, pwr);
+		/*  flush pending interrupts */
+		spin_lock_irqsave(&glue->lock, flags);
+		glue->retry_charger_detect = false;
+		spin_unlock_irqrestore(&glue->lock, flags);
+		musb_readb(musb->mregs, MUSB_INTRUSB);
+		musb_readw(musb->mregs, MUSB_INTRTXE);
+		usb_phy_shutdown(glue->xceiv);
+		clk_disable_unprepare(glue->clk);
+	}
+	return type;
+}
+
 static bool musb_sprd_is_connect_host(struct sprd_glue *glue)
 {
 	struct usb_phy *usb_phy = glue->xceiv;
 	enum usb_charger_type type = usb_phy->charger_detect(usb_phy);
+
+	dev_err(glue->dev, "%s type = %d.\n",__func__, (int)type);
+	if ((type == UNKNOWN_TYPE) && usb_phy->retry_charger_detect) {
+		if (extcon_get_state(glue->edev, EXTCON_USB)) {
+			type = musb_sprd_retry_charger_detect(glue);
+			dev_err(glue->dev, "%s second detectd type is : %d\n", __func__, (int)type);
+		}
+	}
 
 	if (type == SDP_TYPE || type == CDP_TYPE)
 		return true;
@@ -891,7 +1033,7 @@ static void sprd_musb_work(struct work_struct *work)
 		}
 
 		musb->shutdowning = 0;
-		musb->offload_used = false;
+		atomic_set(&musb->offload_used, 0);
 
 		ret = device_for_each_child(glue->dev, NULL,
 					musb_sprd_suspend_child);
@@ -1085,6 +1227,11 @@ static int musb_sprd_probe(struct platform_device *pdev)
 	u32 buf[2];
 	int ret;
 
+	if (sprd_usbmux_check_mode() == MUX_MODE) {
+		dev_info(&pdev->dev, "musb driver stop probe since usb mux jtag\n");
+		return -ENODEV;
+	}
+
 	glue = devm_kzalloc(&pdev->dev, sizeof(*glue), GFP_KERNEL);
 	if (!glue)
 		return -ENOMEM;
@@ -1223,6 +1370,13 @@ static int musb_sprd_probe(struct platform_device *pdev)
 		}
 	}
 
+	glue->audio_nb.notifier_call = musb_sprd_audio_notifier;
+	ret = register_sprd_usbm_notifier(&glue->audio_nb, SPRD_USBM_EVENT_HOST_MUSB);
+	if (ret) {
+		dev_err(glue->dev, "failed to register usb event\n");
+		goto err_extcon_vbus;
+	}
+
 	wakeup_source_init(&glue->wake_lock, "musb-sprd");
 	wakeup_source_init(&glue->pd_wake_lock, "musb-sprd-pd");
 
@@ -1238,7 +1392,8 @@ static int musb_sprd_probe(struct platform_device *pdev)
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	musb_sprd_detect_cable(glue);
+	if (!is_slave)
+		musb_sprd_detect_cable(glue);
 
 	return 0;
 
@@ -1337,13 +1492,18 @@ static void musb_sprd_disable_all_interrupts(struct musb *musb)
 	/* disable dma interrupts */
 	for (i = 1; i <= MUSB_DMA_CHANNELS; i++) {
 		intr = musb_readl(mbase, MUSB_DMA_CHN_INTR(i));
-		if (i < 16)
-			intr |= CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
-				CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR;
-		else
-			intr |= CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
-				CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR |
-				CHN_USBRX_LAST_INT_CLR;
+		intr &= ~(CHN_LLIST_INT_EN | CHN_START_INT_EN |
+			CHN_USBRX_INT_EN | CHN_CLEAR_INT_EN);
+		musb_writel(mbase, MUSB_DMA_CHN_INTR(i),
+			intr);
+	}
+
+	/* flush dma interrupts */
+	for (i = 1; i <= MUSB_DMA_CHANNELS; i++) {
+		intr = musb_readl(mbase, MUSB_DMA_CHN_INTR(i));
+		intr |= CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
+			CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR |
+			CHN_USBRX_LAST_INT_CLR;
 		musb_writel(mbase, MUSB_DMA_CHN_INTR(i),
 			intr);
 	}
@@ -1363,7 +1523,7 @@ static int musb_sprd_suspend(struct device *dev)
 	u32 msk, val;
 	int ret;
 
-	if (musb->is_offload && !musb->offload_used) {
+	if (musb->is_offload && !atomic_read(&musb->offload_used)) {
 		if (glue->vbus) {
 			ret = regulator_disable(glue->vbus);
 			if (ret < 0)
@@ -1389,7 +1549,7 @@ static int musb_sprd_resume(struct device *dev)
 	u32 msk;
 	int ret;
 
-	if (musb->is_offload && !musb->offload_used) {
+	if (musb->is_offload && !atomic_read(&musb->offload_used)) {
 		if (glue->vbus) {
 			ret = regulator_enable(glue->vbus);
 			if (ret < 0)
@@ -1501,6 +1661,7 @@ static const struct of_device_id usb_ids[] = {
 	{ .compatible = "sprd,pike2-musb" },
 	{ .compatible = "sprd,sharkle-musb" },
 	{ .compatible = "sprd,qogirl6-musb" },
+	{ .compatible = "sprd,qogirn6pro-musb" },
 	{}
 };
 

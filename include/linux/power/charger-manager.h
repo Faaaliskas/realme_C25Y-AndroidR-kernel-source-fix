@@ -186,6 +186,31 @@ struct charger_jeita_table {
 	int step_chg_volt;
 };
 
+#define CM_IBAT_BUFF_CNT                    7
+/*
+ * struct cm_ir_compensation
+ * @us: record the full charged battery voltage at normal condition.
+ * @rc: compensation resistor value in mohm
+ * @ibat_buf: record battery current
+ * @us_upper_limit: limit the max battery voltage
+ * @cp_upper_limit_offset: use for charge pump mode to adjust battery over
+ *	voltage protection value.
+ * @us_lower_limit: record the min battery voltage
+ * @ir_compensation_en: enable/disable current and resistor compensation function.
+ * ibat_index: record current battery current in the ibat_buf
+ * @last_target_cccv: record last target cccv point;
+ */
+struct cm_ir_compensation {
+	int us;
+	int rc;
+	int ibat_buf[CM_IBAT_BUFF_CNT];
+	int us_upper_limit;
+	int us_lower_limit;
+	bool ir_compensation_en;
+	int ibat_index;
+	int last_target_cccv;
+};
+
 enum cm_track_state {
 	CAP_TRACK_INIT,
 	CAP_TRACK_IDLE,
@@ -201,9 +226,11 @@ struct cm_track_capacity {
 	int start_cap;
 	int end_vol;
 	int end_cur;
+	int track_finish_cnt;
 	s64 start_time;
 	bool cap_tracking;
 	struct delayed_work track_capacity_work;
+	struct delayed_work track_check_work;
 };
 
 /*
@@ -372,6 +399,12 @@ struct charger_desc {
 	u64 last_query_time;
 
 	u64 charger_safety_time;
+	u64 chg_uicap100_time;
+	int cap_timing_en;
+	int chg_uicap100_timeout;
+	int now_ui_cap;
+	int chg_status_now;
+	bool battery_is_full;
 
 	bool force_set_full;
 	u32 shutdown_voltage;
@@ -382,7 +415,9 @@ struct charger_desc {
 
 	struct charger_jeita_table *jeita_tab;
 	u32 jeita_tab_size;
+	u32 jeita_size[CM_JEITA_MAX];
 	struct charger_jeita_table *jeita_tab_array[CM_JEITA_MAX];
+	bool fchg_jeita_restore;
 
 	bool jeita_disabled;
 	int force_jeita_status;
@@ -400,6 +435,9 @@ struct charger_desc {
 	u32 fast_charge_enable_count;
 	u32 fast_charge_disable_count;
 	u32 double_ic_total_limit_current;
+	bool authenticate;
+	int thermal_fchg_support;
+	struct cm_ir_compensation ir_comp;
 };
 
 #define PSY_NAME_MAX	30
@@ -441,6 +479,9 @@ struct charger_manager {
 	unsigned long fullbatt_vchk_jiffies_at;
 	struct delayed_work fullbatt_vchk_work;
 	struct delayed_work cap_update_work;
+	struct delayed_work ir_compensation_work;
+	struct delayed_work fchg_check_work;
+	struct delayed_work set_sec_current_work;
 	int emergency_stop;
 
 	char psy_name_buf[PSY_NAME_MAX + 1];
@@ -451,8 +492,11 @@ struct charger_manager {
 	u64 charging_end_time;
 	u32 charging_status;
 	const char *brand;
+	int bat_id;
 	struct cm_track_capacity track;
 	int capacity_control;
+	int ato_input_limit;
+	int mmi_chg;
 };
 
 #ifdef CONFIG_CHARGER_MANAGER
@@ -466,46 +510,75 @@ extern int get_battery_id(void);
 extern void get_charger_ic_reg_info(char *reg_info);
 
 enum {
-	ATO_SET = 0,
-	BAT_OVP_SET,
-	AGING_SET,
+	BAT_OVP_SET = 0,
 	FRAMEWORK_SET,
-	BAT_ID_SET,
+	MMI_SET,
+	AGING_SET,
+	ATO_SET,
 	OVER_JEITA_TEMP_LIMIT,
-	BELOW_JEITA_TEMP_LIMIT,
+	VBUS_OVP,
 	BAT_POOR_CONTACT,
+	BELOW_JEITA_TEMP_LIMIT,
+	SAFETY_TIMER,
+	HIZ_SET,
+	HIGH_LOW_TEMP_SET,
 	OTHERS_MAX,
 };
 
 #define CHG_VOL_OFFSET                      150000
-#define CHG_VOL_OFFSET_MAX                  400000
+#define CHG_VOL_OFFSET_MAX                  580000
 #define CHG_LINE_IMPEDANCE                  127
 #define BQ2560X_VINDPM                      4600
 #define CM_WORK_TEMP_MAX                    850
 #define BATTERY_VOLTAGE_MAX                 4550000
 #define BATTERY_RECHARGE_VOLTAGE            4370000
+
 #define CM_BAT_OVP_STATUS                   (1 << 0)
 #define CM_STOP_CHARGE_NODE_STATUS          (1 << 1)
-#define CM_BAT_ID_ERROR_STATUS              (1 << 2)
+#define CM_ATO_MMI_TEST_STATUS              (1 << 2)
 #define CM_AGING_CHARGE_STATUS              (1 << 3)
 #define CM_ATO_CHARGE_STATUS                (1 << 4)
 #define CM_OVER_JEITA_TEMP_LIMIT            (1 << 5)
 #define CM_VBUS_OVP_STATUS                  (1 << 6)
 #define CM_BATT_POOR_CONTACT                (1 << 7)
 #define CM_BELOW_JEITA_TEMP_LIMIT           (1 << 8)
+#define CM_CHARGER_SAFETY_TIMER             (1 << 9)
+#define CM_CHARGER_HIZ_STATUS               (1 << 10)
+#define CM_HIGH_LOW_TEMP_CHG_CTRL           (1 << 11)
+
+#define MAX_INPUT_LIMIT_CURRENT             2200000
+#define MAX_CHARGER_CURRENT                 2200000
+
+#define CM_HIGH_TEMP_LEDON_CURRENT_MAX      500000
+#define CM_HIGH_TEMP_LEDOFF_CURRENT_MAX     1425000
+#define CM_THERMAL_2000MA                   2000000
+#define CM_THERMAL_1000MA                   1000000
+#define CM_THERMAL_500MA                    500000
+
+#define CM_MAIN_CHARGER_CURRENT_RATIO       5
+#define CM_SECOND_CHARGER_CURRENT_RATIO     5
+
+#define FCHG_CHECK_WORK_TIME                1
+#define FCHG_CHECK_WORK_COUNT               5
+
+#define CM_WAIT_HVDCP_SUCC_COUNT            5
+#define SET_SECOND_CURRENT_TIMER            1
+
+#define CM_RESTORE_BATT_VOL_SHAKE           4000000
+#define CM_BATTERY_CV_VOL_4432MV            4432000
+#define CM_BATTERY_CV_VOL_3980MV            3980000
+#define CM_BATTERY_CV_VOL_4112MV            4112000
+
+#define CM_CAP100_TIMEOUT_TIME              1200
 
 #define BAT_TEMP_ABNORMAL                   (-350)
-#define BAT_COUNT                           2
-static int g_bat_id_vol[BAT_COUNT *2] = {
-	0,200,		/*10K, lwn*/
-	300,600,	/*68K, atl*/
+#define BAT_COUNT                           1
+static int g_bat_id_vol[BAT_COUNT * 2] = {
+	300, 600,
 };
 
-void charger_dev_enalbe_charger(int val);
 void set_charge_safety_timer(u64 time);
 void charger_set_ship_mode(void);
-void bq2560x_set_batfet_dis(void);
-void bq2560x_set_iterm(void);
 int get_now_battery_id(void);
 
 #endif /* _CHARGER_MANAGER_H */

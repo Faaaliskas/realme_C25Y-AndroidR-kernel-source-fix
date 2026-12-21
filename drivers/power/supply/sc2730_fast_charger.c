@@ -47,6 +47,7 @@
 
 #define ANA_REG_IB_TRIM_MASK			GENMASK(6, 0)
 #define ANA_REG_IB_TRIM_SHIFT			2
+#define ANA_REG_IB_TRIM_MAX			0x7f
 #define ANA_REG_IB_TRIM_EM_SEL_BIT		BIT(1)
 #define ANA_REG_IB_TRUM_OFFSET			0x1e
 
@@ -76,6 +77,7 @@
 /* FCHG1_TIME2_VALUE is used for detect the time of V > VT2 */
 #define FCHG1_TIME2_VALUE			0x9c4
 
+#define FCHG_VOLTAGE_5V				5000000
 #define FCHG_VOLTAGE_9V				9000000
 #define FCHG_VOLTAGE_12V			12000000
 #define FCHG_VOLTAGE_20V			20000000
@@ -83,6 +85,7 @@
 #define SC2730_FCHG_TIMEOUT			msecs_to_jiffies(5000)
 #define SC2730_FAST_CHARGER_DETECT_MS		msecs_to_jiffies(1000)
 
+#define SC2730_PD_DEFAULT_POWER_UW		10000000
 #define SC2730_PD_START_POWER_MW		18000
 #define SC2730_PD_STOP_POWER_MW			10000
 
@@ -116,10 +119,12 @@ struct sc2730_fchg_info {
 	struct usb_phy *usb_phy;
 	struct notifier_block usb_notify;
 	struct notifier_block pd_notify;
+	struct notifier_block qc_notify;
 	struct power_supply *psy_usb;
 	struct power_supply *psy_tcpm;
 	struct delayed_work work;
 	struct work_struct pd_change_work;
+	struct work_struct qc_change_work;
 	struct mutex lock;
 	struct completion completion;
 	u32 state;
@@ -129,6 +134,7 @@ struct sc2730_fchg_info {
 	bool detected;
 	bool pd_enable;
 	bool sfcp_enable;
+	bool qc_enable;
 	const struct sc27xx_fast_chg_data *pdata;
 };
 
@@ -141,7 +147,7 @@ static int sc2730_fchg_internal_cur_calibration(struct sc2730_fchg_info *info)
 	const struct sc27xx_fast_chg_data *pdata = info->pdata;
 
 	cell = nvmem_cell_get(info->dev, "fchg_cur_calib");
-	if (IS_ERR(cell))
+	if (IS_ERR_OR_NULL(cell))
 		return PTR_ERR(cell);
 
 	buf = nvmem_cell_read(cell, &len);
@@ -160,6 +166,12 @@ static int sc2730_fchg_internal_cur_calibration(struct sc2730_fchg_info *info)
 	 */
 	calib_current = (calib_data & FCHG_CALI_MASK) >> FCHG_CALI_SHIFT;
 	calib_current += ANA_REG_IB_TRUM_OFFSET;
+
+	if (calib_current < 0 || calib_current > ANA_REG_IB_TRIM_MAX) {
+		dev_info(info->dev, "The compensated calib_current exceeds the range of IB_TRIM,"
+			 " calib_current=%d\n", calib_current);
+		calib_current = (calib_data & FCHG_CALI_MASK) >> FCHG_CALI_SHIFT;
+	}
 
 	ret = regmap_update_bits(info->regmap,
 				 pdata->ib_ctrl,
@@ -224,6 +236,7 @@ static irqreturn_t sc2730_fchg_interrupt(int irq, void *dev_id)
 	else
 		info->state = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
 
+	pr_err("%s %d state:%d\n", __func__, __LINE__, info->state);
 	complete(&info->completion);
 
 	return IRQ_HANDLED;
@@ -273,7 +286,7 @@ static int sc2730_fchg_usb_change(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-static u32 sc2730_fchg_get_detect_status(struct sc2730_fchg_info *info)
+static int sc2730_fchg_get_detect_status(struct sc2730_fchg_info *info)
 {
 	unsigned long timeout;
 	int value, ret;
@@ -370,7 +383,7 @@ static u32 sc2730_fchg_get_detect_status(struct sc2730_fchg_info *info)
 					      SC2730_FCHG_TIMEOUT);
 	if (!timeout) {
 		dev_err(info->dev, "timeout to get fast charger status\n");
-		return POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	}
 
 	/*
@@ -384,7 +397,7 @@ static u32 sc2730_fchg_get_detect_status(struct sc2730_fchg_info *info)
 		dev_err(info->dev, "failed to select ib trim mode.\n");
 		return ret;
 	}
-
+	pr_err("%s %d state:%d\n", __func__, __LINE__, info->state);
 	return info->state;
 }
 
@@ -441,6 +454,35 @@ static int sc2730_fchg_sfcp_adjust_voltage(struct sc2730_fchg_info *info,
 	return 0;
 }
 
+static int sc2730_fchg_qc_adjust_voltage(struct sc2730_fchg_info *info,
+					   u32 input_vol)
+{
+	int ret;
+	struct power_supply *psy;
+	union power_supply_propval val;
+
+	val.intval = input_vol;
+
+	psy = power_supply_get_by_name("bq2560x_charger");
+	if (!psy) {
+		dev_err(info->dev, "Cannot find power supply bq2560x_charger\n");
+		power_supply_put(psy);
+		return -ENODEV;
+	}
+
+	ret = power_supply_set_property(psy,
+				POWER_SUPPLY_PROP_VOLTAGE_MAX,
+				&val);
+	power_supply_put(psy);
+	if (ret) {
+		dev_err(info->dev,
+			"failed to set voltage up 9v\n");
+		return ret;
+	}
+
+	return 0;
+}
+
 static const u32 sc2730_snk_pdo[] = {
 	PDO_FIXED(5000, 2000, 0),
 };
@@ -490,13 +532,20 @@ static int sc2730_fchg_pd_adjust_voltage(struct sc2730_fchg_info *info,
 
 	return 0;
 }
-
+	
 static int sc2730_fchg_pd_change(struct notifier_block *nb,
 				 unsigned long event, void *data)
 {
 	struct sc2730_fchg_info *info =
 		container_of(nb, struct sc2730_fchg_info, pd_notify);
 	struct power_supply *psy = data;
+
+	dev_info(info->dev, "fchg %s\n", __func__);
+	if (strcmp(psy->desc->name, "bq2560x_charger") == 0) {
+		dev_info(info->dev, "fchg %s ok\n", __func__);
+		schedule_work(&info->qc_change_work);
+		goto out;
+	}
 
 	if (strcmp(psy->desc->name, "tcpm-source-psy-sc27xx-pd") != 0)
 		goto out;
@@ -512,6 +561,38 @@ out:
 	return NOTIFY_OK;
 }
 
+static void sc2730_fchg_qc_change_work(struct work_struct *data)
+{
+	struct sc2730_fchg_info *info =
+		container_of(data, struct sc2730_fchg_info, qc_change_work);
+	struct power_supply *psy;
+	union power_supply_propval val;
+	int ret;
+
+	psy = power_supply_get_by_name("bq2560x_charger");
+	if (!psy) {
+		dev_err(info->dev, "Cannot find power supply bq2560x_charger\n");
+		power_supply_put(psy);
+		return;
+	}
+	ret = power_supply_get_property(psy,
+				POWER_SUPPLY_PROP_CHARGE_TYPE,
+				&val);
+	power_supply_put(psy);
+	dev_info(info->dev, "fchg %s value = %d\n", __func__, val.intval);
+
+	mutex_lock(&info->lock);
+
+	if (val.intval == POWER_SUPPLY_CHARGE_TYPE_FAST) {
+		info->state = POWER_SUPPLY_CHARGE_TYPE_FAST;
+		info->qc_enable = true;
+	}
+
+	mutex_unlock(&info->lock);
+
+	cm_notify_event(info->psy_usb, CM_EVENT_FAST_CHARGE, NULL);
+
+}
 static void sc2730_fchg_pd_change_work(struct work_struct *data)
 {
 	struct sc2730_fchg_info *info =
@@ -584,6 +665,11 @@ static void sc2730_fchg_pd_change_work(struct work_struct *data)
 {
 
 }
+
+static void sc2730_fchg_qc_change_work(struct work_struct *data)
+{
+
+}
 #endif
 
 static int sc2730_fchg_usb_get_property(struct power_supply *psy,
@@ -627,6 +713,10 @@ static int sc2730_fchg_usb_set_property(struct power_supply *psy,
 			ret = sc2730_fchg_sfcp_adjust_voltage(info, val->intval);
 			if (ret)
 				dev_err(info->dev, "failed to adjust sfcp vol\n");
+		} else if (info->qc_enable) {
+			ret = sc2730_fchg_qc_adjust_voltage(info, val->intval);
+			if (ret)
+				dev_err(info->dev, "failed to adjust qc vol\n");
 		}
 		break;
 
@@ -641,7 +731,17 @@ static int sc2730_fchg_usb_set_property(struct power_supply *psy,
 static int sc2730_fchg_property_is_writeable(struct power_supply *psy,
 					     enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_VOLTAGE_MAX;
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		ret = 1;
+		break;
+	default:
+		ret = 0;
+	}
+
+	return ret;
 }
 
 static enum power_supply_property sc2730_fchg_usb_props[] = {
@@ -667,13 +767,13 @@ static void sc2730_fchg_work(struct work_struct *data)
 	mutex_lock(&info->lock);
 
 	if (!info->limit) {
-		info->state = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
+		info->state = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		info->detected = false;
 		info->sfcp_enable = false;
 		sc2730_fchg_disable(info);
 	} else if (!info->detected) {
 		info->detected = true;
-		if (info->pd_enable) {
+		if (info->pd_enable || info->qc_enable) {
 			sc2730_fchg_disable(info);
 		} else if (sc2730_fchg_get_detect_status(info) ==
 		    POWER_SUPPLY_CHARGE_TYPE_FAST) {
@@ -684,8 +784,8 @@ static void sc2730_fchg_work(struct work_struct *data)
 			info->sfcp_enable = true;
 			mutex_unlock(&info->lock);
 			cm_notify_event(info->psy_usb, CM_EVENT_FAST_CHARGE, NULL);
-			dev_info(info->dev, "pd_enable = %d, sfcp_enable = %d\n",
-				info->pd_enable, info->sfcp_enable);
+			dev_info(info->dev, "pd_enable = %d, sfcp_enable = %d, qc_enable = %d\n",
+				info->pd_enable, info->sfcp_enable, info->qc_enable);
 			return;
 		} else {
 			sc2730_fchg_disable(info);
@@ -694,8 +794,8 @@ static void sc2730_fchg_work(struct work_struct *data)
 
 	mutex_unlock(&info->lock);
 
-	dev_info(info->dev, "pd_enable = %d, sfcp_enable = %d\n",
-		 info->pd_enable, info->sfcp_enable);
+	dev_info(info->dev, "pd_enable = %d, sfcp_enable = %d, qc_enable = %d\n",
+		info->pd_enable, info->sfcp_enable, info->qc_enable);
 }
 
 static int sc2730_fchg_probe(struct platform_device *pdev)
@@ -711,7 +811,7 @@ static int sc2730_fchg_probe(struct platform_device *pdev)
 
 	mutex_init(&info->lock);
 	info->dev = &pdev->dev;
-	info->state = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
+	info->state = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	info->pdata = of_device_get_match_data(info->dev);
 	if (!info->pdata) {
 		dev_err(info->dev, "no matching driver data found\n");
@@ -720,6 +820,7 @@ static int sc2730_fchg_probe(struct platform_device *pdev)
 
 	INIT_DELAYED_WORK(&info->work, sc2730_fchg_work);
 	INIT_WORK(&info->pd_change_work, sc2730_fchg_pd_change_work);
+	INIT_WORK(&info->qc_change_work, sc2730_fchg_qc_change_work);
 	init_completion(&info->completion);
 
 	info->regmap = dev_get_regmap(pdev->dev.parent, NULL);
@@ -821,8 +922,8 @@ static void sc2730_fchg_shutdown(struct platform_device *pdev)
 	 */
 
 	ret = regmap_update_bits(info->regmap, info->base + FCHG_CTRL,
-			FCHG_DET_VOL_MASK << FCHG_DET_VOL_SHIFT,
-			(value & FCHG_DET_VOL_MASK) << FCHG_DET_VOL_SHIFT);
+				 FCHG_DET_VOL_MASK << FCHG_DET_VOL_SHIFT,
+				 (value & FCHG_DET_VOL_MASK) << FCHG_DET_VOL_SHIFT);
 	if (ret)
 		dev_err(info->dev,
 			"failed to set fast charger detect voltage.\n");

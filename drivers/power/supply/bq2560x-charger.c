@@ -5,6 +5,7 @@
  * it under the terms of the GNU General Public License version 2 as
  * published by the Free Software Foundation.
  */
+#include <linux/alarmtimer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
@@ -21,7 +22,6 @@
 #include <linux/slab.h>
 #include <linux/usb/phy.h>
 #include <uapi/linux/usb/charger.h>
-#include <linux/alarmtimer.h>
 
 #define BQ2560X_REG_0				0x0
 #define BQ2560X_REG_1				0x1
@@ -32,9 +32,10 @@
 #define BQ2560X_REG_6				0x6
 #define BQ2560X_REG_7				0x7
 #define BQ2560X_REG_8				0x8
-#define BQ2560X_REG_9				0x7
+#define BQ2560X_REG_9				0x9
 #define BQ2560X_REG_A				0xa
 #define BQ2560X_REG_B				0xb
+#define BQ2560X_REG_NUM				12
 
 #define BQ2560X_BATTERY_NAME			"sc27xx-fgu"
 #define BIT_DP_DM_BC_ENB			BIT(0)
@@ -55,11 +56,16 @@
 #define BQ2560X_REG_OTG_MASK			GENMASK(5, 5)
 
 #define BQ2560X_REG_WATCHDOG_MASK		GENMASK(6, 6)
+#define BQ2560X_REG_WATCHDOG_TIMER_MASK		GENMASK(5, 4)
+#define BQ2560X_REG_WATCHDOG_TIMER_SHIFT	4
 
 #define BQ2560X_REG_TERMINAL_VOLTAGE_MASK	GENMASK(7, 3)
 #define BQ2560X_REG_TERMINAL_VOLTAGE_SHIFT	3
 
 #define BQ2560X_REG_TERMINAL_CUR_MASK		GENMASK(3, 0)
+
+#define BQ2560X_REG_ITERM_EN_MASK           BIT(7)
+#define BQ2560X_REG_ITERM_EN_SHIFT          7
 
 #define BQ2560X_REG_VINDPM_VOLTAGE_MASK		GENMASK(3, 0)
 #define BQ2560X_REG_OVP_MASK			GENMASK(7, 6)
@@ -91,14 +97,42 @@
 #define BQ2560X_FAST_CHARGER_VOLTAGE_MAX	10500000
 #define BQ2560X_NORMAL_CHARGER_VOLTAGE_MAX	6500000
 
-#define WT_START_STOP_CHARGING	100
-
 #define BQ2560X_REG_EN_TIMER_MASK         GENMASK(3, 3)
 #define BQ2560X_REG_EN_TIMER_SHIFT        3
 #define SAFETY_TIMER_COUNT                18000  /* 5h */
 #define BQ2560X_REG01_OTG_EN		     (0x20)  /* 0B00100000 */
 #define BQ2560X_REG01_OTG_DIS            (0xDF)  /* 0B11011111 */
 #define BATFET_DISABLE_VALUE             (0x58) /* 0B01011000 */
+
+#define SGM41512_VENDER_ID             (0x5)
+#define SYV6974B_VENDOR_ID             (0x8)
+#define BQ2560X_VENDOR_ID_MASK		GENMASK(6, 3)
+#define BQ2560X_VENDOR_ID_SHIFT		3
+
+struct bq2560x_charger_reg_tab {
+	int id;
+	u32 addr;
+	char *name;
+};
+
+static struct bq2560x_charger_reg_tab reg_tab[BQ2560X_REG_NUM + 1] = {
+	{0, BQ2560X_REG_0, "EN_HIZ/EN_ICHG_MON/IINDPM"},
+	{1, BQ2560X_REG_1, "PFM _DIS/WD_RST/OTG_CONFIG/CHG_CONFIG/SYS_Min/Min_VBAT_SEL"},
+	{2, BQ2560X_REG_2, "BOOST_LIM/Q1_FULLON/ICHG"},
+	{3, BQ2560X_REG_3, "IPRECHG/ITERM"},
+	{4, BQ2560X_REG_4, "VREG/TOPOFF_TIMER/VRECHG"},
+	{5, BQ2560X_REG_5, "EN_TERM/WATCHDOG/EN_TIMER/CHG_TIMER/TREG/JEITA_ISET"},
+	{6, BQ2560X_REG_6, "OVP/BOOSTV/VINDPM"},
+	{7, BQ2560X_REG_7, "IINDET_EN/TMR2X_EN/BATFET_DIS/JEITA_VSET/BATFET_DLY/"
+				"BATFET_RST_EN/VDPM_BAT_TRACK"},
+	{8, BQ2560X_REG_8, "VBUS_STAT/CHRG_STAT/PG_STAT/THERM_STAT/VSYS_STAT"},
+	{9, BQ2560X_REG_9, "WATCHDOG_FAULT/BOOST_FAULT/CHRG_FAULT/BAT_FAULT/NTC_FAULT"},
+	{10, BQ2560X_REG_A, "VBUS_GD/VINDPM_STAT/IINDPM_STAT/TOPOFF_ACTIVE/ACOV_STAT/"
+				"VINDPM_INT_ MASK/IINDPM_INT_ MASK"},
+	{11, BQ2560X_REG_B, "REG_RST/PN/DEV_REV"},
+	{12, 0, "null"},
+};
+
 static int timer_count;
 static int all_time;
 static bool otg_enable = 0;
@@ -124,11 +158,13 @@ struct bq2560x_charger_info {
 	struct extcon_dev *edev;
 	u32 last_limit_current;
 	u32 role;
+	u32 state;
 	bool need_disable_Q1;
 	u32 actual_limit_current;
 	bool otg_enable;
 	struct alarm otg_timer;
 	int current_term_ma;
+	int chip_id;
 };
 
 struct bq2560x_charger_info *g_charger_info;
@@ -137,6 +173,24 @@ static int bq2560x_charger_set_termina_cur(struct bq2560x_charger_info *info, u3
 static int
 bq2560x_charger_set_limit_current(struct bq2560x_charger_info *info,
 				  u32 limit_cur);
+static int bq2560x_charger_set_current(struct bq2560x_charger_info *info,
+				       u32 cur);
+
+#ifdef WT_COMPILE_FACTORY_VERSION
+static bool is_autotest_mode = false;
+
+static int __init chg_boot_autotest_mode(char *str)
+{
+	if (!str)
+		return 0;
+
+	if (!strncmp(str, "autotest", strlen("autotest")))
+		is_autotest_mode =  true;
+
+	return 0;
+}
+__setup("androidboot.mode=", chg_boot_autotest_mode);
+#endif
 
 static bool bq2560x_charger_is_bat_present(struct bq2560x_charger_info *info)
 {
@@ -184,7 +238,10 @@ static int bq2560x_update_bits(struct bq2560x_charger_info *info, u8 reg,
 			       u8 mask, u8 data)
 {
 	u8 v;
+	u8 v_r;
 	int ret;
+	int ret_w;
+	int ret_r;
 
 	ret = bq2560x_read(info, reg, &v);
 	if (ret < 0)
@@ -208,25 +265,58 @@ static int bq2560x_update_bits(struct bq2560x_charger_info *info, u8 reg,
 					__func__, __LINE__, otg_enable, v);
 	}
 
+	if (info->chip_id == SGM41512_VENDER_ID) {
+		ret_w = bq2560x_write(info, reg, v);
+		if (ret_w < 0) {
+			dev_info(g_charger_info->dev, "[%s][%d] bq2560x_write failed.\n", __func__, __LINE__);
+			return ret_w;
+		}
 
-	return bq2560x_write(info, reg, v);
+		ret_r = bq2560x_read(info, reg, &v_r);
+		if (ret_r < 0) {
+			dev_info(g_charger_info->dev, "[%s][%d] bq2560x_read failed.\n", __func__, __LINE__);
+			return ret_w;
+		}
+
+		if (BQ2560X_REG_B == reg) {
+			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
+			return ret_w;
+		}
+	
+		if (BQ2560X_REG_RESET_MASK == mask) {
+			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
+			return ret_w;
+		}
+
+		if ((v & mask) == (v_r & mask)) {
+			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d write data and read data is same.\n", __func__, __LINE__, reg);
+			return ret_w;
+		} else {
+			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d write data v_r:0X%xand read data v_w:0X%x is not same.\n", __func__, __LINE__, reg, v_r, v);
+			return bq2560x_write(info, reg, v);
+		}
+	} else {
+		return bq2560x_write(info, reg, v);
+	}
 }
 
-void bq2560x_set_batfet_dis(void)
+int bq2560x_set_batfet_dis(struct bq2560x_charger_info *info)
 {
 	u8 v = 0;
 	int ret = 0;
 
-	ret = bq2560x_read(g_charger_info, BQ2560X_REG_7, &v);
+	ret = bq2560x_read(info, BQ2560X_REG_7, &v);
 	dev_info(g_charger_info->dev, "[%s][%d]ret:%d  v:0X%x \n",
 					__func__, __LINE__, ret, v);
 	if (ret < 0)
-		return;
+		return ret;
 	if (v == BATFET_DISABLE_VALUE)
-		return;
+		return 0;
 	ret = bq2560x_write(g_charger_info, BQ2560X_REG_7, BATFET_DISABLE_VALUE);
 	if (ret)
 		dev_err(g_charger_info->dev, "reset bq2560x BQ2560X_REG_7 failed\n");
+	
+	return ret;
 }
 
 void bq2560x_set_iterm(void)
@@ -293,6 +383,21 @@ void set_charge_safety_timer(u64 time)
 	}
 }
 
+static void bq2560x_set_watchdog_timer_status(struct bq2560x_charger_info *info, u8 reg_val)
+{
+	u8 v;
+
+	if (info->role == BQ2560X_ROLE_MASTER_DEFAULT) {
+		bq2560x_update_bits(info, BQ2560X_REG_5,
+					   BQ2560X_REG_WATCHDOG_TIMER_MASK,
+					   reg_val << BQ2560X_REG_WATCHDOG_TIMER_SHIFT);
+		bq2560x_read(info, BQ2560X_REG_5, &v);
+		dev_err(info->dev, "master ic set_watchdog_timer 0x%x = 0x%x\n", BQ2560X_REG_5, v);
+	} else {
+		dev_err(info->dev, "only one charge ic\n");
+	}
+}
+
 static int
 bq2560x_charger_set_vindpm(struct bq2560x_charger_info *info, u32 vol)
 {
@@ -333,13 +438,22 @@ bq2560x_charger_set_termina_vol(struct bq2560x_charger_info *info, u32 vol)
 {
 	u8 reg_val;
 
-	if (vol < 3500)
-		reg_val = 0x0;
-	else if (vol >= 4440)
-		reg_val = 0x2e;
-	else
-		reg_val = (vol - 3856) / 32;
-
+	if (info->chip_id == SGM41512_VENDER_ID) {
+		if (vol < 3848)
+			reg_val = 0x0;
+		else if (vol >= 4616)
+			reg_val = 0x18;
+		else
+			reg_val = (vol - 3848) / 32;
+	} else {
+		if (vol < 3856)
+			reg_val = 0x0;
+		else if (vol >= 4624)
+			reg_val = 0x18;
+		else
+			reg_val = (vol - 3856) / 32;
+	}
+	pr_err("%s set_cv:%d\n", __func__, reg_val);
 	return bq2560x_update_bits(info, BQ2560X_REG_4,
 				   BQ2560X_REG_TERMINAL_VOLTAGE_MASK,
 				   reg_val << BQ2560X_REG_TERMINAL_VOLTAGE_SHIFT);
@@ -362,6 +476,16 @@ bq2560x_charger_set_termina_cur(struct bq2560x_charger_info *info, u32 cur)
 				   reg_val);
 }
 
+static int bq2560x_charger_set_termina_en(struct bq2560x_charger_info *info, int val)
+{
+	u8 v = 1;
+
+	v = val ? 1 : 0;
+	return bq2560x_update_bits(info, BQ2560X_REG_5,
+				    BQ2560X_REG_ITERM_EN_MASK,
+					v << BQ2560X_REG_ITERM_EN_SHIFT);
+}
+
 static int bq2560x_charger_hw_init(struct bq2560x_charger_info *info)
 {
 	struct power_supply_battery_info bat_info = { };
@@ -370,6 +494,7 @@ static int bq2560x_charger_hw_init(struct bq2560x_charger_info *info)
 	int bat_id = 0;
 
 	bat_id = get_battery_id();
+	dev_warn(info->dev, "%s %d bat_id : %d.\n", __func__, __LINE__, bat_id);
 	ret = power_supply_get_battery_info(info->psy_usb, &bat_info, bat_id);
 	if (ret) {
 		dev_warn(info->dev, "no battery information is supplied\n");
@@ -446,9 +571,18 @@ static int bq2560x_charger_hw_init(struct bq2560x_charger_info *info)
 		}
 
 		ret = bq2560x_charger_set_limit_current(info,
-							info->cur.unknown_cur);
-		if (ret)
+							info->cur.sdp_limit);
+		if (ret) {
 			dev_err(info->dev, "set bq2560x limit current failed\n");
+			return ret;
+		}
+		
+		ret = bq2560x_charger_set_current(info,
+							info->cur.sdp_cur);
+		if (ret) {
+			dev_err(info->dev, "set bq2560x chg current failed\n");
+			return ret;
+		}
 	}
 
 	return ret;
@@ -485,6 +619,11 @@ bq2560x_charger_get_charge_voltage(struct bq2560x_charger_info *info,
 static int bq2560x_charger_start_charge(struct bq2560x_charger_info *info)
 {
 	int ret;
+
+#ifdef WT_COMPILE_FACTORY_VERSION
+	if (is_autotest_mode)
+		return -1;
+#endif
 
 	ret = bq2560x_update_bits(info, BQ2560X_REG_0,
 				  BQ2560X_REG_EN_HIZ_MASK, 0);
@@ -556,6 +695,23 @@ void charger_dev_enalbe_charger(int val)
 		bq2560x_charger_stop_charge(g_charger_info);
 }
 
+static int bq2560x_charger_get_vendor_id(struct bq2560x_charger_info *info)
+{
+	u8 reg_val = 0;
+	int ret;
+
+	ret = bq2560x_read(info, BQ2560X_REG_B, &reg_val);
+	if (ret < 0) {
+		dev_err(info->dev, "read vendor id failed\n");
+		return reg_val;
+	}
+
+	reg_val &= BQ2560X_VENDOR_ID_MASK;
+	reg_val >>= BQ2560X_VENDOR_ID_SHIFT;
+
+	return reg_val;
+}
+
 static int bq2560x_charger_set_current(struct bq2560x_charger_info *info,
 				       u32 cur)
 {
@@ -595,7 +751,26 @@ bq2560x_charger_set_limit_current(struct bq2560x_charger_info *info,
 				  u32 limit_cur)
 {
 	u8 reg_val;
-	int ret;
+	int ret, cur;
+
+	switch (info->usb_phy->chg_type) {
+		case SDP_TYPE:
+			cur = info->cur.sdp_limit;
+			break;
+		case DCP_TYPE:
+			cur = info->cur.dcp_limit;
+			break;
+		case CDP_TYPE:
+			cur = info->cur.cdp_limit;
+			break;
+		default:
+			cur = info->cur.unknown_limit;
+	}
+
+	if (cur < limit_cur)
+		limit_cur = cur;
+
+	dev_err(info->dev, "%s set limit current = %d\n", __func__, limit_cur);
 
 	if (limit_cur >= BQ2560X_LIMIT_CURRENT_MAX)
 		limit_cur = BQ2560X_LIMIT_CURRENT_MAX;
@@ -799,6 +974,7 @@ static void bq2560x_charger_work(struct work_struct *data)
 	mutex_lock(&info->lock);
 
 	if (info->limit > 0 && !info->charging && present) {
+		bq2560x_charger_feed_watchdog(info, 0);
 		/* set current limitation and start to charge */
 		switch (info->usb_phy->chg_type) {
 		case SDP_TYPE:
@@ -834,6 +1010,7 @@ static void bq2560x_charger_work(struct work_struct *data)
 	} else if ((!info->limit && info->charging) || !present) {
 		/* Stop charging */
 		info->charging = false;
+		info->state = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
 		bq2560x_charger_stop_charge(info);
 	}
 
@@ -853,6 +1030,13 @@ static int bq2560x_charger_usb_change(struct notifier_block *nb,
 
 	info->limit = limit;
 
+#ifdef WT_COMPILE_FACTORY_VERSION
+	if (is_autotest_mode && (info->limit > 0)) {
+		bq2560x_update_bits(info, BQ2560X_REG_0, BQ2560X_REG_EN_HIZ_MASK, BIT(7));
+		dev_info(info->dev, "start charger to set hiz\n");
+	}
+#endif
+
 	/*
 	 * only master should do work when vbus change.
 	 * let info->limit = limit, slave will online, too.
@@ -864,6 +1048,26 @@ static int bq2560x_charger_usb_change(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static void bq2560x_dump_register(struct bq2560x_charger_info *info)
+{
+	int i, ret, len, idx = 0;
+	u8 reg_val;
+	char buf[256];
+
+	memset(buf, '\0', sizeof(buf));
+	for (i = 0; i < BQ2560X_REG_NUM; i++) {
+		ret = bq2560x_read(info,  reg_tab[i].addr, &reg_val);
+		if (ret == 0) {
+			len = snprintf(buf + idx, sizeof(buf) - idx,
+				       "[REG_0x%.2x]=0x%.2x  ",
+				       reg_tab[i].addr, reg_val);
+			idx += len;
+		}
+	}
+
+	dev_err(info->dev, "%s: %s", __func__, buf);
+}
+
 static int bq2560x_charger_usb_get_property(struct power_supply *psy,
 					    enum power_supply_property psp,
 					    union power_supply_propval *val)
@@ -872,6 +1076,10 @@ static int bq2560x_charger_usb_get_property(struct power_supply *psy,
 	u32 cur, online, health;
 	enum usb_charger_type type;
 	int ret = 0;
+	u8 term_v;
+
+	if (!info)
+		return -EINVAL;
 
 	mutex_lock(&info->lock);
 
@@ -940,6 +1148,11 @@ static int bq2560x_charger_usb_get_property(struct power_supply *psy,
 		}
 		break;
 
+	case POWER_SUPPLY_PROP_IC_REG:
+		val->intval = 0;
+		bq2560x_dump_register(info);
+		break;
+
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		type = info->usb_phy->chg_type;
 
@@ -959,7 +1172,50 @@ static int bq2560x_charger_usb_get_property(struct power_supply *psy,
 		default:
 			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		}
+		break;
 
+	case POWER_SUPPLY_PROP_CHARGER_ENABLE:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_ITERM:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_TIMER_ENABLE:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		if (info->state)
+			 val->intval = info->state;
+		else
+			 val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_OTG_ONLINE:
+		val->intval = info->otg_enable;
+		break;
+
+	case POWER_SUPPLY_PROP_HIZ_STATUS:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_ITERM_ENABLE:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_VINDPM:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_BATFET_DIS:
+		val->intval = 0;
+		break;
+
+	case POWER_SUPPLY_PROP_TERM_STATUS:
+		bq2560x_read(info, BQ2560X_REG_8, &term_v);
+		val->intval = ((term_v & BIT(4)) && (term_v & BIT(3))) ? 1 : 0;
 		break;
 
 	default:
@@ -1005,10 +1261,64 @@ static int bq2560x_charger_usb_set_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		pr_err("%s set_cv:%d\n", __func__, val->intval);
 		ret = bq2560x_charger_set_termina_vol(info, val->intval / 1000);
 		if (ret < 0)
 			dev_err(info->dev, "failed to set terminate voltage\n");
 		break;
+
+	case POWER_SUPPLY_PROP_CHARGER_ENABLE:
+		dev_info(info->dev, "%s :enable_charge = %d\n", __func__, val->intval);
+		if (val->intval)
+			bq2560x_charger_start_charge(info);
+		else
+			bq2560x_charger_stop_charge(info);
+		break;
+
+	case POWER_SUPPLY_PROP_ITERM:
+		if (info->role == BQ2560X_ROLE_MASTER_DEFAULT)
+			ret = bq2560x_charger_set_termina_cur(info, 256);
+		else
+			ret = bq2560x_charger_set_termina_cur(info, 60);
+
+		if (ret) {
+			dev_err(info->dev, "set bq2560x terminal cur failed\n");
+		}
+		break;
+
+	case POWER_SUPPLY_PROP_ITERM_ENABLE:
+		ret = bq2560x_charger_set_termina_en(info, val->intval);
+		if (ret) {
+			dev_err(info->dev, "set bq2560x terminal enable failed\n");
+		}
+		break;
+
+	case POWER_SUPPLY_PROP_TIMER_ENABLE:
+		set_en_timer_enable(0);
+		dev_err(info->dev, "set bq2560x timer disable : %d\n", ret);
+		break;
+
+	case POWER_SUPPLY_PROP_VINDPM:
+		ret = bq2560x_charger_set_vindpm(info, val->intval);
+		if (ret) {
+			dev_err(info->dev, "set bq2560x vindpm vol failed\n");
+		}
+		break;
+	case POWER_SUPPLY_PROP_BATFET_DIS:
+		ret = bq2560x_set_batfet_dis(info);
+		if (ret) {
+			dev_err(info->dev, "set bq2560x BATFET disable failed\n");
+		}
+		break;
+
+	case POWER_SUPPLY_PROP_HIZ_STATUS:
+		dev_err(info->dev, "%s set hiz status %d\n", __func__, __LINE__);
+		ret = bq2560x_update_bits(info, BQ2560X_REG_0,
+			BQ2560X_REG_EN_HIZ_MASK, val->intval << BQ2560X_REG_EN_HIZ_SHIFT);
+		if (ret)
+			dev_err(info->dev, "disable HIZ mode failed\n");
+		break;
+
 	default:
 		ret = -EINVAL;
 	}
@@ -1024,8 +1334,15 @@ static int bq2560x_charger_property_is_writeable(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+	case POWER_SUPPLY_PROP_HIZ_STATUS:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_STATUS:
+	case POWER_SUPPLY_PROP_CHARGER_ENABLE:
+	case POWER_SUPPLY_PROP_ITERM:
+	case POWER_SUPPLY_PROP_TIMER_ENABLE:
+	case POWER_SUPPLY_PROP_ITERM_ENABLE:
+	case POWER_SUPPLY_PROP_VINDPM:
+	case POWER_SUPPLY_PROP_BATFET_DIS:
 		ret = 1;
 		break;
 
@@ -1053,7 +1370,18 @@ static enum power_supply_property bq2560x_usb_props[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_HIZ_STATUS,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_IC_REG,
+	POWER_SUPPLY_PROP_CHARGER_ENABLE,
+	POWER_SUPPLY_PROP_ITERM,
+	POWER_SUPPLY_PROP_TIMER_ENABLE,
+	POWER_SUPPLY_PROP_VINDPM,
+	POWER_SUPPLY_PROP_BATFET_DIS,
+	POWER_SUPPLY_PROP_OTG_ONLINE,
+	POWER_SUPPLY_PROP_HIZ_STATUS,
+	POWER_SUPPLY_PROP_ITERM_ENABLE,
+	POWER_SUPPLY_PROP_TERM_STATUS,
 };
 
 static const struct power_supply_desc bq2560x_charger_desc = {
@@ -1115,12 +1443,16 @@ bq2560x_charger_feed_watchdog_work(struct work_struct *work)
 	int ret;
 	dev_info(info->dev, "[%s][%d]otg_enable:%d feed watchdog work!\n",
 				__func__, __LINE__, otg_enable);
-	ret = bq2560x_update_bits(info, BQ2560X_REG_1,
-				  BQ2560X_REG_WATCHDOG_MASK,
-				  BQ2560X_REG_WATCHDOG_MASK);
-	if (ret) {
-		dev_err(info->dev, "reset bq2560x failed\n");
-		return;
+	if (info->role == BQ2560X_ROLE_MASTER_DEFAULT) {
+		ret = bq2560x_update_bits(info, BQ2560X_REG_1,
+					  BQ2560X_REG_WATCHDOG_MASK,
+					  BQ2560X_REG_WATCHDOG_MASK);
+		if (ret) {
+			dev_err(info->dev, "reset bq2560x failed\n");
+			return;
+		}
+	} else if (info->role == BQ2560X_ROLE_SLAVE) {
+		dev_err(info->dev, "only one charge ic\n");
 	}
 	schedule_delayed_work(&info->wdt_work, HZ * 15);
 }
@@ -1243,6 +1575,20 @@ static int bq2560x_charger_disable_otg(struct regulator_dev *dev)
 				  BIT_DP_DM_BC_ENB, 0);
 }
 
+static void bq2560x_charger_shutdown(struct i2c_client *client)
+{
+	struct bq2560x_charger_info *info = i2c_get_clientdata(client);
+	int ret;
+
+	info->otg_enable = false;
+	ret = bq2560x_update_bits(info, BQ2560X_REG_1,
+					BQ2560X_REG_OTG_MASK,
+					0);
+	if (ret) {
+		dev_err(info->dev, "disable bq2560x otg failed\n");
+	}
+}
+
 static int bq2560x_charger_vbus_is_enabled(struct regulator_dev *dev)
 {
 	struct bq2560x_charger_info *info = rdev_get_drvdata(dev);
@@ -1330,6 +1676,8 @@ static int bq2560x_charger_probe(struct i2c_client *client,
 	alarm_init(&info->otg_timer, ALARM_BOOTTIME, NULL);
 	i2c_set_clientdata(client, info);
 
+	info->chip_id = bq2560x_charger_get_vendor_id(info); 
+	dev_err(dev, "%s chip_id with 0x%.2x\n", __func__, info->chip_id);
 	g_charger_info = info;
 	ret = device_property_read_bool(dev, "role-slave");
 	if (ret)
@@ -1441,6 +1789,8 @@ static int bq2560x_charger_probe(struct i2c_client *client,
 		return ret;
 	}
 
+	/* disable kernel charge IC watchdog timer */
+	bq2560x_set_watchdog_timer_status(info,0);
 	bq2560x_charger_detect_status(info);
 	INIT_DELAYED_WORK(&info->otg_work, bq2560x_charger_otg_work);
 	INIT_DELAYED_WORK(&info->wdt_work,
@@ -1550,6 +1900,7 @@ static struct i2c_driver bq2560x_master_charger_driver = {
 	.probe = bq2560x_charger_probe,
 	.remove = bq2560x_charger_remove,
 	.id_table = bq2560x_i2c_id,
+	.shutdown = bq2560x_charger_shutdown,
 };
 
 static struct i2c_driver bq2560x_slave_charger_driver = {
@@ -1560,6 +1911,7 @@ static struct i2c_driver bq2560x_slave_charger_driver = {
 	.probe = bq2560x_charger_probe,
 	.remove = bq2560x_charger_remove,
 	.id_table = bq2560x_slave_i2c_id,
+	.shutdown = bq2560x_charger_shutdown,
 };
 
 module_i2c_driver(bq2560x_master_charger_driver);
