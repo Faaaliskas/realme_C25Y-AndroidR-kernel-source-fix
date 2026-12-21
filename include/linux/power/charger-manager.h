@@ -19,6 +19,15 @@
 #include <linux/extcon.h>
 #include <linux/alarmtimer.h>
 
+typedef enum {
+	CHARGER_SUBTYPE_DEFAULT = 0,
+	CHARGER_SUBTYPE_FASTCHG_VOOC,
+	CHARGER_SUBTYPE_FASTCHG_SVOOC,
+	CHARGER_SUBTYPE_PD,
+	CHARGER_SUBTYPE_QC,
+	CHARGER_SUBTYPE_PE20
+} OPLUS_CHARGER_SUBTYPE;
+
 enum data_source {
 	CM_BATTERY_PRESENT,
 	CM_NO_BATTERY,
@@ -405,6 +414,8 @@ struct charger_desc {
 	int now_ui_cap;
 	int chg_status_now;
 	bool battery_is_full;
+	bool battery_is_uvlo;
+	int uvlo_trigger_cnt;
 
 	bool force_set_full;
 	u32 shutdown_voltage;
@@ -482,6 +493,8 @@ struct charger_manager {
 	struct delayed_work ir_compensation_work;
 	struct delayed_work fchg_check_work;
 	struct delayed_work set_sec_current_work;
+	struct delayed_work uvlo_work;
+	struct delayed_work first_set_limit_work;
 	int emergency_stop;
 
 	char psy_name_buf[PSY_NAME_MAX + 1];
