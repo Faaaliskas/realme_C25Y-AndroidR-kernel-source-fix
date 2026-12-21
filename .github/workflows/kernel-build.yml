@@ -75,13 +75,13 @@ jobs:
             --set-str CMDLINE "console=tty0 loglevel=7 ignore_loglevel" \
             -e CMDLINE_EXTEND
           make O=out-debug ARCH=arm64 olddefconfig \
-            CC=../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang \
+            CC="$PWD/../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-
+            CROSS_COMPILE="$PWD/../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-"
           make O=out-debug ARCH=arm64 -j"$(nproc)" \
-            CC=../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang \
+            CC="$PWD/../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel- \
+            CROSS_COMPILE="$PWD/../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-" \
             Image.gz Image
 
       - name: Upload Debug Kernel Artifacts

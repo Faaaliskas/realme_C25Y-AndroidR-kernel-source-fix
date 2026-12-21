@@ -1782,6 +1782,10 @@ static int bq2560x_charger_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
+	INIT_DELAYED_WORK(&info->otg_work, bq2560x_charger_otg_work);
+	INIT_DELAYED_WORK(&info->wdt_work,
+			  bq2560x_charger_feed_watchdog_work);
+
 	info->usb_notify.notifier_call = bq2560x_charger_usb_change;
 	ret = usb_register_notifier(info->usb_phy, &info->usb_notify);
 	if (ret) {
@@ -1792,9 +1796,6 @@ static int bq2560x_charger_probe(struct i2c_client *client,
 	/* disable kernel charge IC watchdog timer */
 	bq2560x_set_watchdog_timer_status(info,0);
 	bq2560x_charger_detect_status(info);
-	INIT_DELAYED_WORK(&info->otg_work, bq2560x_charger_otg_work);
-	INIT_DELAYED_WORK(&info->wdt_work,
-			  bq2560x_charger_feed_watchdog_work);
 
 	return 0;
 }
