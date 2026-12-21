@@ -133,16 +133,8 @@
 #define LWN_BATTERY_VOLTAGE_MIN_5000  	0
 int sc27xx_fgu_bat_id = 0;
 
-enum sc27xx_fgu_track_state {
-	CAP_TRACK_INIT,
-	CAP_TRACK_IDLE,
-	CAP_TRACK_UPDATING,
-	CAP_TRACK_DONE,
-	CAP_TRACK_ERR,
-};
-
 struct sc27xx_fgu_track_capacity {
-	enum sc27xx_fgu_track_state state;
+	enum cm_track_state state;
 	bool clear_cap_flag;
 	int start_clbcnt;
 	int start_cap;
@@ -1403,10 +1395,6 @@ static int sc27xx_fgu_get_property(struct power_supply *psy,
 		val->intval = data->boot_vol;
 		break;
 
-	case POWER_SUPPLY_PROP_BATID_VOLT:
-		val->intval = batid_volt;
-		break;
-
 	default:
 		ret = -EINVAL;
 		break;
@@ -1643,7 +1631,6 @@ static enum power_supply_property sc27xx_fgu_props[] = {
 	POWER_SUPPLY_PROP_CALIBRATE,
 	POWER_SUPPLY_PROP_VOLTAGE_BOOT,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
-	POWER_SUPPLY_PROP_BATID_VOLT,
 };
 
 static const struct power_supply_desc sc27xx_fgu_desc = {
@@ -2258,8 +2245,8 @@ static void sc27xx_fgu_track_capacity_monitor(struct sc27xx_fgu_data *data)
 			}
 
 
-			if ((data->chg_type == POWER_SUPPLY_CHARGER_TYPE_UNKNOWN)
-			    || (data->chg_type == POWER_SUPPLY_USB_CHARGER_TYPE_SDP)) {
+			if ((data->chg_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)
+			    || (data->chg_type == POWER_SUPPLY_USB_TYPE_SDP)) {
 				dev_err(data->dev, "chg_type not support, ret = %d\n", ret);
 				return;
 			}
