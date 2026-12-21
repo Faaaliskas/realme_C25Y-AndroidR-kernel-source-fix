@@ -59,3 +59,38 @@ jobs:
             out/System.map
             out/.config
           if-no-files-found: error
+
+      - name: Build Debug Kernel (Framebuffer Console Logs)
+        run: |
+          rm -rf out-debug && cp -a out out-debug
+          ./scripts/config --file out-debug/.config \
+            -e VT \
+            -e VT_CONSOLE \
+            -e FRAMEBUFFER_CONSOLE \
+            -e FRAMEBUFFER_CONSOLE_DETECT_PRIMARY \
+            -e DRM_FBDEV_EMULATION \
+            -e FB \
+            -e PRINTK_TIME \
+            -d LOGO \
+            --set-str CMDLINE "console=tty0 loglevel=7 ignore_loglevel" \
+            -e CMDLINE_EXTEND
+          make O=out-debug ARCH=arm64 olddefconfig \
+            CC=../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-
+          make O=out-debug ARCH=arm64 -j"$(nproc)" \
+            CC=../prebuilts-master/clang/host/linux-x86/clang-r383902b/bin/clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=../prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel- \
+            Image.gz Image
+
+      - name: Upload Debug Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RMX3265-kernel-debug-fbcon
+          include-hidden-files: true
+          path: |
+            out-debug/arch/arm64/boot/Image.gz
+            out-debug/arch/arm64/boot/Image
+            out-debug/.config
+          if-no-files-found: error
