@@ -253,46 +253,46 @@ static int bq2560x_update_bits(struct bq2560x_charger_info *info, u8 reg,
 	if (BQ2560X_REG_1 == reg) {
 		if(otg_enable) {
 			v = v | BQ2560X_REG01_OTG_EN; /* 0B00100000, otg is enbale */
-			dev_info(g_charger_info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
+			dev_info(info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
 						 __func__, __LINE__, otg_enable, v);
 		} else {
 			v = v & BQ2560X_REG01_OTG_DIS;/* 0B11011111, otg is disable */
-			dev_info(g_charger_info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
+			dev_info(info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
 						__func__, __LINE__, otg_enable, v);
 		}
 	} else {
-		dev_info(g_charger_info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
+		dev_info(info->dev, "[%s][%d]otg_enable:%d  v:0X%x \n",
 					__func__, __LINE__, otg_enable, v);
 	}
 
 	if (info->chip_id == SGM41512_VENDER_ID) {
 		ret_w = bq2560x_write(info, reg, v);
 		if (ret_w < 0) {
-			dev_info(g_charger_info->dev, "[%s][%d] bq2560x_write failed.\n", __func__, __LINE__);
+			dev_info(info->dev, "[%s][%d] bq2560x_write failed.\n", __func__, __LINE__);
 			return ret_w;
 		}
 
 		ret_r = bq2560x_read(info, reg, &v_r);
 		if (ret_r < 0) {
-			dev_info(g_charger_info->dev, "[%s][%d] bq2560x_read failed.\n", __func__, __LINE__);
+			dev_info(info->dev, "[%s][%d] bq2560x_read failed.\n", __func__, __LINE__);
 			return ret_w;
 		}
 
 		if (BQ2560X_REG_B == reg) {
-			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
+			dev_info(info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
 			return ret_w;
 		}
 	
 		if (BQ2560X_REG_RESET_MASK == mask) {
-			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
+			dev_info(info->dev, "[%s][%d]reg0x%d  v_r:0X%x, v_w:0X%x \n", __func__, __LINE__, reg, v_r, v);
 			return ret_w;
 		}
 
 		if ((v & mask) == (v_r & mask)) {
-			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d write data and read data is same.\n", __func__, __LINE__, reg);
+			dev_info(info->dev, "[%s][%d]reg0x%d write data and read data is same.\n", __func__, __LINE__, reg);
 			return ret_w;
 		} else {
-			dev_info(g_charger_info->dev, "[%s][%d]reg0x%d write data v_r:0X%xand read data v_w:0X%x is not same.\n", __func__, __LINE__, reg, v_r, v);
+			dev_info(info->dev, "[%s][%d]reg0x%d write data v_r:0X%xand read data v_w:0X%x is not same.\n", __func__, __LINE__, reg, v_r, v);
 			return bq2560x_write(info, reg, v);
 		}
 	} else {
@@ -306,15 +306,15 @@ int bq2560x_set_batfet_dis(struct bq2560x_charger_info *info)
 	int ret = 0;
 
 	ret = bq2560x_read(info, BQ2560X_REG_7, &v);
-	dev_info(g_charger_info->dev, "[%s][%d]ret:%d  v:0X%x \n",
+	dev_info(info->dev, "[%s][%d]ret:%d  v:0X%x \n",
 					__func__, __LINE__, ret, v);
 	if (ret < 0)
 		return ret;
 	if (v == BATFET_DISABLE_VALUE)
 		return 0;
-	ret = bq2560x_write(g_charger_info, BQ2560X_REG_7, BATFET_DISABLE_VALUE);
+	ret = bq2560x_write(info, BQ2560X_REG_7, BATFET_DISABLE_VALUE);
 	if (ret)
-		dev_err(g_charger_info->dev, "reset bq2560x BQ2560X_REG_7 failed\n");
+		dev_err(info->dev, "reset bq2560x BQ2560X_REG_7 failed\n");
 	
 	return ret;
 }
