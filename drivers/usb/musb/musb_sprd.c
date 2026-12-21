@@ -34,7 +34,6 @@
 #include <linux/wait.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
-#include <linux/usb/sprd_usbm.h>
 #include <linux/tp_usb_notifier.h>
 
 #include "musb_core.h"
